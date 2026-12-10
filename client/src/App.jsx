@@ -1,19 +1,33 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CircleMarker, MapContainer, Polygon, Polyline, TileLayer, Tooltip } from 'react-leaflet';
+import { CircleMarker, MapContainer, Polygon, Polyline, TileLayer, Tooltip, useMap } from 'react-leaflet';
 import 'leaflet/dist/leaflet.css';
 import './App.css';
 
-const HOME = { lat: 10.0469, lng: 76.3182 };
+const HOME = { lat: 10.0479, lng: 76.3347 };
 const PLAYER_COLOR = '#22c55e';
-const TILE_URL = 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png';
+const TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+const BLITZ_DURATION_SECONDS = 180;
 
 function createPlayerId() {
   return globalThis.crypto?.randomUUID?.() ?? `player-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
+function getSessionPlayerId() {
+  const storageKey = 'turf-blitz-player-id';
+  try {
+    const savedId = window.sessionStorage.getItem(storageKey);
+    if (savedId) return savedId;
+    const playerId = createPlayerId();
+    window.sessionStorage.setItem(storageKey, playerId);
+    return playerId;
+  } catch {
+    return createPlayerId();
+  }
+}
+
 function trailCenters(coords = []) {
   return coords.map((boundary) => {
-    if (!Array.isArray(boundary) || boundary.length === 0) return boundary;
+    if (!hasValidLatLngPositions(boundary)) return null;
     const total = boundary.reduce(
       (sum, point) => [sum[0] + point[0], sum[1] + point[1]],
       [0, 0],
@@ -22,30 +36,59 @@ function trailCenters(coords = []) {
   });
 }
 
+function hasValidLatLngPositions(positions) {
+  return Array.isArray(positions) && positions.length > 0 && positions.every(
+    (position) => Array.isArray(position) &&
+      position.length >= 2 &&
+      Number.isFinite(position[0]) &&
+      Number.isFinite(position[1]),
+  );
+}
+
+function RecenterMap({ center }) {
+  const map = useMap();
+
+  useEffect(() => {
+    if (center) map.flyTo([center.lat, center.lng], 17, { animate: true, duration: 1.2 });
+  }, [center, map]);
+
+  return null;
+}
+
 function App() {
-  const playerIdRef = useRef(createPlayerId());
+  const playerIdRef = useRef(null);
+  if (playerIdRef.current === null) playerIdRef.current = getSessionPlayerId();
+  const hasJoinedRef = useRef(false);
   const positionRef = useRef(HOME);
   const socketRef = useRef(null);
   const watchIdRef = useRef(null);
   const wakeLockRef = useRef(null);
   const liveGpsRef = useRef(false);
   const toastTimerRef = useRef(null);
+  const rebasePendingRef = useRef(false);
+  const anchorMovePendingRef = useRef(false);
+  const gpsFirstFixRef = useRef(false);
 
   const [serverUrl, setServerUrl] = useState(`ws://${window.location.hostname}:3001`);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [socketState, setSocketState] = useState('connecting');
   const [snapshot, setSnapshot] = useState({ players: [], claimedHexes: {}, activeTrails: {} });
+  const [mapCenter, setMapCenter] = useState(HOME);
   const [toast, setToast] = useState(null);
   const [liveGps, setLiveGps] = useState(false);
   const [gpsMessage, setGpsMessage] = useState('Keyboard controls ready');
+  const [timerDeadline, setTimerDeadline] = useState(() => Date.now() + BLITZ_DURATION_SECONDS * 1000);
+  const [timeLeft, setTimeLeft] = useState(BLITZ_DURATION_SECONDS);
 
   const send = useCallback((message) => {
     const socket = socketRef.current;
-    if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+    if (socket?.readyState !== WebSocket.OPEN) return false;
+    socket.send(JSON.stringify(message));
+    return true;
   }, []);
 
   const sendJoin = useCallback(() => {
-    send({
+    return send({
       type: 'JOIN',
       id: playerIdRef.current,
       name: 'You',
@@ -54,6 +97,30 @@ function App() {
       lng: positionRef.current.lng,
     });
   }, [send]);
+
+  const sendAnchorMove = useCallback((lat, lng) => {
+    const sent = send({
+      type: 'MOVE',
+      id: playerIdRef.current,
+      lat,
+      lng,
+      resetAnchor: true,
+    });
+    anchorMovePendingRef.current = !sent;
+  }, [send]);
+
+  const rebaseAt = useCallback((lat, lng) => {
+    const nextPosition = { lat, lng };
+    positionRef.current = nextPosition;
+    setMapCenter(nextPosition);
+    const message = { type: 'REBASE', id: playerIdRef.current, lat, lng };
+    if (socketRef.current?.readyState === WebSocket.OPEN) {
+      socketRef.current.send(JSON.stringify(message));
+      rebasePendingRef.current = false;
+    } else {
+      rebasePendingRef.current = true;
+    }
+  }, []);
 
   const showToast = useCallback((event) => {
     setToast(event);
@@ -72,21 +139,44 @@ function App() {
       return undefined;
     }
 
+    const previousSocket = socketRef.current;
+    if (previousSocket && previousSocket !== socket && previousSocket.readyState < WebSocket.CLOSING) {
+      previousSocket.close(1000, 'Reconnecting');
+    }
     socketRef.current = socket;
     setSocketState('connecting');
 
-    socket.addEventListener('open', () => {
+    socket.onopen = () => {
       if (disposed) return;
       setSocketState('connected');
-      sendJoin();
-    });
-    socket.addEventListener('close', () => {
+      if (!hasJoinedRef.current && sendJoin()) hasJoinedRef.current = true;
+      if (rebasePendingRef.current) {
+        socket.send(JSON.stringify({
+          type: 'REBASE',
+          id: playerIdRef.current,
+          lat: positionRef.current.lat,
+          lng: positionRef.current.lng,
+        }));
+        rebasePendingRef.current = false;
+      }
+      if (anchorMovePendingRef.current) {
+        socket.send(JSON.stringify({
+          type: 'MOVE',
+          id: playerIdRef.current,
+          lat: positionRef.current.lat,
+          lng: positionRef.current.lng,
+          resetAnchor: true,
+        }));
+        anchorMovePendingRef.current = false;
+      }
+    };
+    socket.onclose = () => {
       if (!disposed) setSocketState('disconnected');
-    });
-    socket.addEventListener('error', () => {
+    };
+    socket.onerror = () => {
       if (!disposed) setSocketState('error');
-    });
-    socket.addEventListener('message', (messageEvent) => {
+    };
+    socket.onmessage = (messageEvent) => {
       if (disposed) return;
       try {
         const payload = JSON.parse(messageEvent.data);
@@ -105,18 +195,28 @@ function App() {
       } catch {
         // Ignore malformed server messages and keep the connection alive.
       }
-    });
+    };
 
     return () => {
       disposed = true;
       if (socketRef.current === socket) socketRef.current = null;
-      socket.close();
+      socket.onopen = null;
+      socket.close(1000, 'Client cleanup');
     };
-  }, [serverUrl, sendJoin, showToast]);
+  }, [serverUrl, send, sendJoin, showToast]);
 
   useEffect(() => () => {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
   }, []);
+
+  useEffect(() => {
+    const updateTimer = () => {
+      setTimeLeft(Math.max(0, Math.ceil((timerDeadline - Date.now()) / 1000)));
+    };
+    updateTimer();
+    const intervalId = window.setInterval(updateTimer, 250);
+    return () => window.clearInterval(intervalId);
+  }, [timerDeadline]);
 
   const moveByKeyboard = useCallback((latDelta, lngDelta) => {
     const nextPosition = {
@@ -156,6 +256,7 @@ function App() {
       wakeLockRef.current = null;
     }
     liveGpsRef.current = false;
+    gpsFirstFixRef.current = false;
     setLiveGps(false);
     setGpsMessage('Keyboard controls ready');
   }, []);
@@ -166,6 +267,7 @@ function App() {
       return;
     }
     liveGpsRef.current = true;
+    gpsFirstFixRef.current = true;
     setLiveGps(true);
     setGpsMessage('Waiting for GPS signal…');
     try {
@@ -175,14 +277,36 @@ function App() {
     }
     watchIdRef.current = navigator.geolocation.watchPosition(
       ({ coords }) => {
-        positionRef.current = { lat: coords.latitude, lng: coords.longitude };
-        send({ type: 'MOVE', id: playerIdRef.current, lat: coords.latitude, lng: coords.longitude });
+        if (gpsFirstFixRef.current) {
+          gpsFirstFixRef.current = false;
+          rebaseAt(coords.latitude, coords.longitude);
+          sendAnchorMove(coords.latitude, coords.longitude);
+        } else {
+          positionRef.current = { lat: coords.latitude, lng: coords.longitude };
+          send({ type: 'MOVE', id: playerIdRef.current, lat: coords.latitude, lng: coords.longitude });
+        }
         setGpsMessage('Live GPS tracking');
       },
       (error) => setGpsMessage(error.message || 'Unable to read GPS location'),
       { enableHighAccuracy: true, maximumAge: 0, timeout: 12000 },
     );
-  }, [send]);
+  }, [rebaseAt, send, sendAnchorMove]);
+
+  const centerOnMe = useCallback(() => {
+    if (!navigator.geolocation) {
+      setGpsMessage('GPS is unavailable in this browser');
+      return;
+    }
+    setGpsMessage('Finding your location…');
+    navigator.geolocation.getCurrentPosition(
+      ({ coords }) => {
+        rebaseAt(coords.latitude, coords.longitude);
+        setGpsMessage(liveGpsRef.current ? 'Live GPS tracking' : 'Centered on your GPS location');
+      },
+      (error) => setGpsMessage(error.message || 'Unable to read GPS location'),
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 12000 },
+    );
+  }, [rebaseAt]);
 
   useEffect(() => () => {
     if (watchIdRef.current !== null) navigator.geolocation?.clearWatch(watchIdRef.current);
@@ -203,31 +327,59 @@ function App() {
   const me = players.find((player) => player.id === playerIdRef.current);
   const onReset = () => {
     send({ type: 'RESET' });
-    sendJoin();
+    hasJoinedRef.current = false;
+    if (sendJoin()) hasJoinedRef.current = true;
+    setTimerDeadline(Date.now() + BLITZ_DURATION_SECONDS * 1000);
     setToast({ type: 'RESET' });
   };
 
+  const resetTimer = () => {
+    setTimerDeadline(Date.now() + BLITZ_DURATION_SECONDS * 1000);
+  };
+
+  const timerText = `${String(Math.floor(timeLeft / 60)).padStart(2, '0')}:${String(timeLeft % 60).padStart(2, '0')}`;
+  const toastType = toast?.type?.toLowerCase().replace('_', '-');
+  const toastHeadline = toast?.type === 'CAPTURED'
+    ? `+${toast.count} HEX CAPTURED!`
+    : toast?.type === 'TRAIL_CUT'
+      ? `TRAIL CUT! ${toast.cutBy} severed ${toast.victim}'s trail`
+      : toast?.type === 'RESET'
+        ? 'MATCH RESET'
+        : 'SPEED LIMIT EXCEEDED — TRAIL SEVERED';
+  const toastDetail = toast?.type === 'CAPTURED'
+    ? 'Territory secured'
+    : toast?.type === 'TRAIL_CUT'
+      ? 'An opponent’s trail has been severed'
+      : toast?.type === 'RESET'
+        ? 'Fresh match is underway'
+        : 'Move at walking speed to protect your trail';
+
   return (
     <main className="game-shell">
-      <MapContainer className="game-map" center={[HOME.lat, HOME.lng]} zoom={17} zoomControl={false}>
+      <MapContainer className="game-map dark-map-tiles" center={[HOME.lat, HOME.lng]} zoom={17} minZoom={13} maxZoom={21} zoomControl={false}>
+        <RecenterMap center={mapCenter} />
         <TileLayer
-          attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>'
+          attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
           url={TILE_URL}
-          subdomains="abcd"
-          maxZoom={20}
+          maxNativeZoom={19}
+          maxZoom={21}
         />
 
-        {Object.entries(snapshot.claimedHexes ?? {}).map(([hex, owner]) => owner.coords && (
-          <Polygon
-            key={`claimed-${hex}`}
-            positions={owner.coords}
-            pathOptions={{ color: owner.color, fillColor: owner.color, fillOpacity: 0.42, weight: 1 }}
-          />
-        ))}
+        {Object.entries(snapshot.claimedHexes ?? {}).map(([hex, owner]) => {
+          const positions = owner.coords;
+          if (!hasValidLatLngPositions(positions) || positions.length < 3) return null;
+          return (
+            <Polygon
+              key={`claimed-${hex}`}
+              positions={positions}
+              pathOptions={{ color: owner.color, fillColor: owner.color, fillOpacity: 0.48, weight: 1.5 }}
+            />
+          );
+        })}
 
         {Object.entries(snapshot.activeTrails ?? {}).map(([id, trail]) => {
           const positions = trailCenters(trail.coords);
-          if (positions.length < 2) return null;
+          if (!hasValidLatLngPositions(positions)) return null;
           return (
             <Polyline
               key={`trail-${id}`}
@@ -235,7 +387,7 @@ function App() {
               pathOptions={{
                 color: trail.color,
                 opacity: 0.95,
-                weight: 4,
+                weight: 4.5,
                 dashArray: '6, 8',
                 className: 'trail-glow',
               }}
@@ -271,8 +423,17 @@ function App() {
             <div className="brand-subtitle">KOCHI · LIVE TERRITORY</div>
           </div>
         </div>
-        <div className={`connection-pill ${socketState}`}>
-          <span className="connection-dot" />{socketState === 'connected' ? 'LIVE' : socketState.toUpperCase()}
+        <div className="topbar-center">
+          <div className={`timer-pill ${timeLeft === 0 ? 'timer-ended' : ''}`}>
+            <span className="timer-label">BLITZ TIMER</span>
+            <strong>{timerText}</strong>
+            <button type="button" onClick={resetTimer} aria-label="Reset Blitz timer" title="Reset timer">
+              <span className="timer-reset-full">Reset</span><span className="timer-reset-short">↻</span>
+            </button>
+          </div>
+          <div className={`connection-pill ${socketState}`}>
+            <span className="connection-dot" />{socketState === 'connected' ? 'LIVE' : socketState.toUpperCase()}
+          </div>
         </div>
         <button className="icon-button settings-button" aria-label="Open developer settings" onClick={() => setDrawerOpen(true)}>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.25a3.75 3.75 0 1 0 0 7.5 3.75 3.75 0 0 0 0-7.5Z" /><path d="m19.4 13.5 1.1.85-1.1 1.9-1.32-.43a7.7 7.7 0 0 1-1.48.86l-.24 1.37h-2.2l-.25-1.37a7.7 7.7 0 0 1-1.48-.86l-1.31.43-1.1-1.9 1.1-.85a7.1 7.1 0 0 1 0-1.7l-1.1-.85 1.1-1.9 1.31.43a7.7 7.7 0 0 1 1.48-.86l.25-1.37h2.2l.24 1.37a7.7 7.7 0 0 1 1.48.86l1.32-.43 1.1 1.9-1.1.85a7.1 7.1 0 0 1 0 1.7Z" transform="translate(-1.6 0)" /></svg>
@@ -295,16 +456,17 @@ function App() {
       </section>
 
       {toast && (
-        <div className={`event-toast ${toast.type === 'SPEED_LIMIT' ? 'toast-danger' : ''}`} role="status">
+        <div className={`event-toast event-${toastType} ${toast.type === 'SPEED_LIMIT' ? 'toast-danger' : ''}`} role="status">
           <span className="toast-icon">{toast.type === 'CAPTURED' ? '✦' : toast.type === 'RESET' ? '↻' : '!'}</span>
           <div>
-            <strong>{toast.type === 'TRAIL_CUT' ? 'TRAIL CUT' : toast.type === 'CAPTURED' ? 'TERRITORY CAPTURED' : toast.type === 'RESET' ? 'MATCH RESET' : 'SPEED LIMIT EXCEEDED — TRAIL SEVERED'}</strong>
-            <small>{toast.type === 'TRAIL_CUT' ? `${toast.cutBy} cut ${toast.victim}'s trail` : toast.type === 'CAPTURED' ? `+${toast.count} hex${toast.count === 1 ? '' : 'es'} claimed` : toast.type === 'RESET' ? 'Fresh match is underway' : 'Move at walking speed to protect your trail'}</small>
+            <strong>{toastHeadline}</strong>
+            <small>{toastDetail}</small>
           </div>
         </div>
       )}
 
-      <div className="map-coordinates"><span className="target-icon">◎</span> TINKERSPACE KOCHI <span>10.0469° N · 76.3182° E</span></div>
+      <button className="center-on-me glass-panel" onClick={centerOnMe}><span>◎</span>Center on Me</button>
+      <div className="map-coordinates"><span className="target-icon">◎</span> TINKERSPACE KOCHI <span>10.0479° N · 76.3347° E</span></div>
 
       <footer className="control-dock glass-panel">
         <div className="dock-status">
@@ -324,7 +486,7 @@ function App() {
             <span className="button-icon">↻</span><span>Reset Match</span>
           </button>
         </div>
-        <div className="keyboard-hint"><span className="keycap">W</span><span className="keycap">A</span><span className="keycap">S</span><span className="keycap">D</span><span>or arrow keys to move</span></div>
+        <div className="keyboard-hint"><span className="demo-mode-badge"><i />DEMO MODE</span><span className="keycap">W</span><span className="keycap">A</span><span className="keycap">S</span><span className="keycap">D</span><span>or arrows</span></div>
       </footer>
 
       {drawerOpen && (
