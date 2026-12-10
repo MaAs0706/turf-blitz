@@ -219,3 +219,88 @@ button { color: inherit; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; scroll-behavior: auto !important; }
 }
+
+/* STRATA night-run palette */
+.strata-dark {
+  color: #f1f5f9;
+  background: #0b1015;
+  --line: #28323d;
+}
+.strata-dark .game-map,
+.strata-dark .leaflet-container { background: #101820; }
+.dark-map-tiles .leaflet-tile-pane { filter: invert(92%) hue-rotate(180deg) brightness(90%) contrast(90%) saturate(85%); }
+.strata-dark .leaflet-control-attribution { border: 1px solid #35404b !important; background: rgba(12,18,24,.88) !important; color: #9aa8b6 !important; }
+.strata-dark .leaflet-control-attribution a { color: #c4d0db !important; }
+.strata-dark .leaflet-tooltip.player-tooltip { border-color: #3b4651; background: rgba(14,20,26,.96); color: #f8fafc; box-shadow: 0 4px 16px rgba(0,0,0,.45); }
+.strata-dark .scoreboard,
+.strata-dark .control-dock { border-color: #2a3540; background: rgba(15,22,29,.96); color: #f1f5f9; box-shadow: 0 10px 34px rgba(0,0,0,.42); }
+.strata-dark .scoreboard-brand { border-color: #26323c; }
+.strata-dark .brand-mark { background: rgba(252,76,2,.13); }
+.strata-dark .brand-subtitle { color: #9aa8b6; }
+.strata-dark .segment-live { border-color: #244b35; background: #10281b; color: #9ae6b4; }
+.strata-dark .segment-live.connecting,
+.strata-dark .segment-live.reconnecting { border-color: #574218; background: #2b2110; color: #f5d58c; }
+.strata-dark .segment-live.disconnected,
+.strata-dark .segment-live.error { border-color: #592c30; background: #30191c; color: #fda4af; }
+.strata-dark .panel-heading { color: #9aa8b6; }
+.strata-dark .panel-heading span:last-child,
+.strata-dark .scoreboard-foot { color: #82909d; }
+.strata-dark .score-row { border-color: #222d37; background: #111920; }
+.strata-dark .score-self { background: rgba(252,76,2,.12); }
+.strata-dark .score-rank { background: #202a34; color: #c4ced8; }
+.strata-dark .rank-first { background: #392d13; color: #f5c451; }
+.strata-dark .score-name,
+.strata-dark .score-count { color: #f1f5f9; }
+.strata-dark .score-name em { background: rgba(252,76,2,.16); color: #ff8a55; }
+.strata-dark .trail-badge { border-color: #664018; background: #2b1f12; color: #ffc47b; }
+.strata-dark .score-count small,
+.strata-dark .empty-score { color: #9aa8b6; }
+.strata-dark .recenter-button,
+.strata-dark .icon-button { border-color: #2a3540; background: rgba(16,24,31,.96); color: #e2e8f0; box-shadow: 0 5px 18px rgba(0,0,0,.35); }
+.strata-dark .recenter-button span { color: #ff6b2a; }
+.strata-dark .recenter-button:hover,
+.strata-dark .icon-button:hover { border-color: #8c3b1c; color: #ff8a55; }
+.strata-dark .map-coordinates { border-color: #34404b; background: rgba(13,20,26,.9); color: #d2dbe4; box-shadow: 0 4px 15px rgba(0,0,0,.32); }
+.strata-dark .map-coordinates > span:last-child { color: #91a0ad; }
+.strata-dark .telemetry-strip { border-color: #28333e; }
+.strata-dark .metric + .metric::before { background: #34404b; }
+.strata-dark .metric-label { color: #91a0ad; }
+.strata-dark .metric-value,
+.strata-dark .time-value strong { color: #f8fafc; }
+.strata-dark .territory-value { color: #ff6b2a; }
+.strata-dark .metric-value small { color: #9aa8b6; }
+.strata-dark .timer-controls button { border-color: #34404b; background: #1a242d; color: #d2dbe4; }
+.strata-dark .dock-status { color: #9aa8b6; }
+.strata-dark .gps-accuracy { color: #91a0ad; }
+.strata-dark .action-button:not(.gps-button) { border-color: #34404b; background: #1a242d; color: #e2e8f0; }
+.strata-dark .action-button:not(.gps-button):hover { background: #222e38; }
+.strata-dark .scooter-button .button-icon,
+.strata-dark .reset-button .button-icon { color: #aab7c3; }
+.strata-dark .event-toast { box-shadow: 0 8px 25px rgba(0,0,0,.38); }
+.strata-dark .event-captured { border-color: #286641; background: rgba(12,35,23,.97); }
+.strata-dark .event-captured .toast-icon { background: #17472b; color: #4ade80; }
+.strata-dark .event-captured strong { color: #86efac; }
+.strata-dark .event-captured small { color: #b7e4c4; }
+.strata-dark .event-trail-cut { border-color: #71461d; background: rgba(43,29,15,.97); }
+.strata-dark .event-trail-cut .toast-icon { background: #573214; color: #fb923c; }
+.strata-dark .event-trail-cut strong { color: #fdba74; }
+.strata-dark .event-trail-cut small { color: #e6c8a7; }
+.strata-dark .event-speed-limit,
+.strata-dark .toast-danger { border-color: #702c33; background: rgba(48,20,24,.97); }
+.strata-dark .event-speed-limit .toast-icon,
+.strata-dark .toast-danger .toast-icon { background: #5a2027; color: #f87171; }
+.strata-dark .event-speed-limit strong,
+.strata-dark .toast-danger strong { color: #fca5a5; }
+.strata-dark .event-speed-limit small,
+.strata-dark .toast-danger small { color: #e8b7ba; }
+.strata-dark .event-reset { border-color: #344b68; background: rgba(19,31,46,.97); color: #bfdbfe; }
+.strata-dark .event-reset strong { color: #93c5fd; }
+.strata-dark .toast-close { background: rgba(255,255,255,.08); color: #d2dbe4; }
+.strata-dark .dev-drawer { border-color: #2a3540; background: #10171d; }
+.strata-dark .drawer-heading h2,
+.strata-dark .dev-drawer label { color: #e2e8f0; }
+.strata-dark .drawer-help,
+.strata-dark .drawer-meta > span { color: #91a0ad; }
+.strata-dark .dev-drawer input { border-color: #34404b; background: #151f27; color: #f1f5f9; }
+.strata-dark .drawer-meta { border-color: #2a3540; }
+.strata-dark .drawer-meta code { color: #c7d2dc; }

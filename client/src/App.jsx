@@ -409,9 +409,9 @@ function App() {
   const exposedTrailLength = me?.activeTrail?.length ?? 0;
 
   return (
-    <main className="game-shell">
+    <main className="game-shell strata-dark">
       <MapContainer
-        className="game-map outdoor-map"
+        className="game-map dark-map-tiles"
         center={[HOME.lat, HOME.lng]}
         zoom={17}
         minZoom={13}
