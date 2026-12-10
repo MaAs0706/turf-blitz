@@ -3,351 +3,267 @@ import {
   cellToLatLng,
   greatCircleDistance,
   gridDisk,
+  gridDistance,
+  gridRing,
   latLngToCell,
 } from 'h3-js';
-import { snapToWalkable } from './roadSnap.js';
 
 export const RES = 11;
-export const CENTER = { lat: 10.0479, lng: 76.3347 };
-export const players = new Map();
-const startingHexesByPlayer = new WeakMap();
-
-const SPEED_LIMIT_MS = 9.0;
-const JITTER_THRESHOLD_METERS = 2.5;
-const MAX_CAPTURE_RADIUS = 12;
-const MAX_ARENA_RADIUS_METERS = 900;
+export const CENTER = Object.freeze({ lat: 10.0479, lng: 76.3347 });
+export const MAX_ARENA_METERS = 1200;
+const SPEED_LIMIT_MPS = 9;
+const JITTER_METERS = 2.5;
 const METERS_PER_DEGREE_LAT = 111_320;
 const METERS_PER_DEGREE_LNG = METERS_PER_DEGREE_LAT * Math.cos((CENTER.lat * Math.PI) / 180);
 
-function toArenaMeters(lat, lng) {
-  return {
-    x: (lng - CENTER.lng) * METERS_PER_DEGREE_LNG,
-    y: (lat - CENTER.lat) * METERS_PER_DEGREE_LAT,
-  };
+function inArena(lat, lng) {
+  return Number.isFinite(lat) && Number.isFinite(lng) &&
+    greatCircleDistance([CENTER.lat, CENTER.lng], [lat, lng], 'm') <= MAX_ARENA_METERS;
 }
 
-function fromArenaMeters(x, y) {
-  return {
-    lat: CENTER.lat + y / METERS_PER_DEGREE_LAT,
-    lng: CENTER.lng + x / METERS_PER_DEGREE_LNG,
-  };
+function makeBoundary(hex) {
+  const [centerLat, centerLng] = cellToLatLng(hex);
+  if (!Number.isFinite(centerLat) || !Number.isFinite(centerLng)) return [];
+  return cellToBoundary(hex).filter(([lat, lng]) => Number.isFinite(lat) && Number.isFinite(lng));
 }
 
-function isWithinArena(lat, lng) {
-  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return false;
-  const { x, y } = toArenaMeters(lat, lng);
-  return Math.hypot(x, y) <= MAX_ARENA_RADIUS_METERS;
-}
-
-function clampToArena(lat, lng) {
-  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return { ...CENTER };
-  const { x, y } = toArenaMeters(lat, lng);
-  const distance = Math.hypot(x, y);
-  if (distance <= MAX_ARENA_RADIUS_METERS) return { lat, lng };
-  const scale = MAX_ARENA_RADIUS_METERS / distance;
-  return fromArenaMeters(x * scale, y * scale);
-}
-
-function snapInsideArena(lat, lng) {
-  const bounded = clampToArena(lat, lng);
-  const snapped = snapToWalkable(bounded.lat, bounded.lng);
-  return isWithinArena(snapped.lat, snapped.lng) ? snapped : bounded;
-}
-
-function findEnclosedHexes(player) {
-  if (player.claimedHexes.size === 0) return new Set();
-
-  let latTotal = 0;
-  let lngTotal = 0;
-  for (const hex of player.claimedHexes) {
-    const [lat, lng] = cellToLatLng(hex);
-    latTotal += lat;
-    lngTotal += lng;
+function findEnclosedHexes(claimedHexes, centerHex, trailHexes) {
+  let maximumTrailDistance = 0;
+  for (const trailHex of trailHexes) {
+    try {
+      maximumTrailDistance = Math.max(maximumTrailDistance, gridDistance(centerHex, trailHex));
+    } catch {
+      // All game cells share a resolution; keep the bounded fill resilient to an invalid pair.
+    }
   }
-
-  const centerCell = latLngToCell(
-    latTotal / player.claimedHexes.size,
-    lngTotal / player.claimedHexes.size,
-    RES,
-  );
-  const boundedHexes = gridDisk(centerCell, MAX_CAPTURE_RADIUS);
-  const boundedSet = new Set(boundedHexes);
-  const outsideReachable = new Set();
+  const radius = Math.max(1, maximumTrailDistance + 1);
+  const bounded = gridDisk(centerHex, radius);
+  const boundedSet = new Set(bounded);
+  const reachable = new Set();
   const queue = [];
 
-  // Any unclaimed hex on the edge of the bounded disk can reach the outside.
-  for (const hex of boundedHexes) {
-    if (player.claimedHexes.has(hex)) continue;
-    const touchesOutside = gridDisk(hex, 1).some((neighbor) => !boundedSet.has(neighbor));
-    if (touchesOutside) {
-      outsideReachable.add(hex);
+  for (const hex of gridRing(centerHex, radius)) {
+    if (!claimedHexes.has(hex) && !reachable.has(hex)) {
+      reachable.add(hex);
       queue.push(hex);
     }
   }
 
-  for (let index = 0; index < queue.length; index += 1) {
-    const hex = queue[index];
+  for (let cursor = 0; cursor < queue.length; cursor += 1) {
+    const hex = queue[cursor];
     for (const neighbor of gridDisk(hex, 1)) {
-      if (
-        boundedSet.has(neighbor) &&
-        !player.claimedHexes.has(neighbor) &&
-        !outsideReachable.has(neighbor)
-      ) {
-        outsideReachable.add(neighbor);
+      if (boundedSet.has(neighbor) && !claimedHexes.has(neighbor) && !reachable.has(neighbor)) {
+        reachable.add(neighbor);
         queue.push(neighbor);
       }
     }
   }
 
-  const enclosedHexes = new Set();
-  for (const hex of boundedHexes) {
-    if (!player.claimedHexes.has(hex) && !outsideReachable.has(hex)) {
-      enclosedHexes.add(hex);
+  return new Set(bounded.filter((hex) => !claimedHexes.has(hex) && !reachable.has(hex)));
+}
+
+export class GameEngine {
+  constructor() {
+    this.players = new Map();
+    this.lastEvent = null;
+  }
+
+  addPlayer(id, name, color, lat, lng, isBot = false) {
+    if (id == null || typeof name !== 'string' || typeof color !== 'string' || !inArena(lat, lng)) {
+      return null;
     }
-  }
-  return enclosedHexes;
-}
 
-export function addPlayer(id, name, color, lat, lng, isBot = false) {
-  ({ lat, lng } = snapInsideArena(lat, lng));
-  const cell = latLngToCell(lat, lng, RES);
-  const claimedHexes = new Set(gridDisk(cell, 1));
-  const playerData = {
-    id,
-    name,
-    color,
-    lat,
-    lng,
-    lastTimestamp: null,
-    speedMs: 0,
-    speedWarning: false,
-    claimedHexes,
-    activeTrail: [],
-    score: 0,
-    isBot,
-  };
-  const existingPlayer = players.get(id);
-  const player = existingPlayer
-    ? Object.assign(existingPlayer, playerData)
-    : playerData;
+    const hex = latLngToCell(lat, lng, RES);
+    const claimedHexes = new Set(gridDisk(hex, 1));
+    for (const rival of this.players.values()) {
+      if (rival.id === id) continue;
+      for (const startingHex of claimedHexes) rival.claimedHexes.delete(startingHex);
+      rival.score = rival.claimedHexes.size;
+    }
 
-  players.set(id, player);
-  startingHexesByPlayer.set(player, new Set(claimedHexes));
-  return player;
-}
-
-export function rebasePlayer(id, lat, lng) {
-  const player = players.get(id);
-  if (!player) return null;
-
-  if (!(player.claimedHexes instanceof Set)) player.claimedHexes = new Set();
-  if (!Array.isArray(player.activeTrail)) player.activeTrail = [];
-  ({ lat, lng } = snapInsideArena(lat, lng));
-  const cell = latLngToCell(lat, lng, RES);
-  const oldStartingHexes = startingHexesByPlayer.get(player) ?? new Set();
-  for (const hex of oldStartingHexes) player.claimedHexes.delete(hex);
-
-  const newStartingHexes = new Set(gridDisk(cell, 1));
-  for (const hex of newStartingHexes) player.claimedHexes.add(hex);
-  startingHexesByPlayer.set(player, newStartingHexes);
-
-  player.lat = lat;
-  player.lng = lng;
-  player.lastTimestamp = null;
-  player.speedMs = 0;
-  player.speedWarning = false;
-  player.activeTrail = [];
-  return player;
-}
-
-export function handleLocation(
-  id,
-  lat,
-  lng,
-  timestamp = Date.now(),
-  { resetAnchor = false, skipRoadSnap = false } = {},
-) {
-  const player = players.get(id);
-  if (!player) return null;
-  if (!isWithinArena(lat, lng)) return null;
-
-  if (!skipRoadSnap) {
-    const snapped = snapToWalkable(lat, lng);
-    if (!isWithinArena(snapped.lat, snapped.lng)) return null;
-    lat = snapped.lat;
-    lng = snapped.lng;
+    const player = {
+      id,
+      name,
+      color,
+      lat,
+      lng,
+      lastTimestamp: null,
+      speedMs: 0,
+      speedWarning: false,
+      claimedHexes,
+      activeTrail: [],
+      score: claimedHexes.size,
+      isBot: Boolean(isBot),
+    };
+    this.players.set(id, player);
+    return player;
   }
 
-  if (!(player.claimedHexes instanceof Set)) player.claimedHexes = new Set();
-  if (!Array.isArray(player.activeTrail)) player.activeTrail = [];
+  handleLocation(id, rawLat, rawLng, timestamp = Date.now(), opts = {}) {
+    const player = this.players.get(id);
+    if (!player || !inArena(rawLat, rawLng) || !Number.isFinite(timestamp)) return null;
 
-  if (
-    resetAnchor ||
-    !player.lastTimestamp ||
-    timestamp - player.lastTimestamp > 3000
-  ) {
-    player.lat = lat;
-    player.lng = lng;
-    player.lastTimestamp = timestamp;
-    player.speedMs = 0;
+    const { resetAnchor = false, forceSpeedMps = null } = opts ?? {};
+    const gapMs = timestamp - player.lastTimestamp;
+    if (resetAnchor || !player.lastTimestamp || gapMs > 3500) {
+      player.lat = rawLat;
+      player.lng = rawLng;
+      player.lastTimestamp = timestamp;
+      player.speedWarning = false;
+      player.speedMs = 0;
+      return null;
+    }
+
+    const stepMeters = greatCircleDistance([player.lat, player.lng], [rawLat, rawLng], 'm');
+    const dtSeconds = Math.max(gapMs / 1000, 0.05);
+    player.speedMs = Number.isFinite(forceSpeedMps) ? forceSpeedMps : stepMeters / dtSeconds;
+
+    if (player.speedMs > SPEED_LIMIT_MPS) {
+      player.speedWarning = true;
+      player.activeTrail = [];
+      player.lat = rawLat;
+      player.lng = rawLng;
+      player.lastTimestamp = timestamp;
+      const event = {
+        type: 'SPEED_LIMIT',
+        playerId: id,
+        playerName: player.name,
+        speedKmh: Math.round(player.speedMs * 3.6),
+        message: `${player.name} exceeded the walking speed limit. Trail severed.`,
+      };
+      this.lastEvent = event;
+      return event;
+    }
+
     player.speedWarning = false;
+    if (stepMeters < JITTER_METERS) return null;
+
+    player.lat = rawLat;
+    player.lng = rawLng;
+    player.lastTimestamp = timestamp;
+    const hex = latLngToCell(rawLat, rawLng, RES);
+
+    let firstVictim = null;
+    for (const rival of this.players.values()) {
+      if (rival.id === id || !rival.activeTrail.includes(hex)) continue;
+      rival.activeTrail = [];
+      firstVictim ??= rival;
+    }
+    if (firstVictim) {
+      const event = {
+        type: 'TRAIL_CUT',
+        attackerId: id,
+        attackerName: player.name,
+        victimId: firstVictim.id,
+        victimName: firstVictim.name,
+        message: `${player.name} cut ${firstVictim.name}'s trail.`,
+      };
+      this.lastEvent = event;
+      return event;
+    }
+
+    if (player.claimedHexes.has(hex) && player.activeTrail.length > 0) {
+      const capturedHexes = new Set(player.activeTrail);
+      for (const trailHex of capturedHexes) player.claimedHexes.add(trailHex);
+      for (const enclosedHex of findEnclosedHexes(player.claimedHexes, hex, capturedHexes)) {
+        player.claimedHexes.add(enclosedHex);
+        capturedHexes.add(enclosedHex);
+      }
+
+      for (const rival of this.players.values()) {
+        if (rival.id === id) continue;
+        for (const capturedHex of capturedHexes) rival.claimedHexes.delete(capturedHex);
+        rival.activeTrail = rival.activeTrail.filter((trailHex) => !capturedHexes.has(trailHex));
+        rival.score = rival.claimedHexes.size;
+      }
+
+      player.activeTrail = [];
+      player.score = player.claimedHexes.size;
+      const event = {
+        type: 'CAPTURED',
+        playerId: id,
+        playerName: player.name,
+        count: capturedHexes.size,
+        message: `${player.name} captured ${capturedHexes.size} hex${capturedHexes.size === 1 ? '' : 'es'}.`,
+      };
+      this.lastEvent = event;
+      return event;
+    }
+
+    if (!player.claimedHexes.has(hex) && !player.activeTrail.includes(hex)) {
+      player.activeTrail.push(hex);
+    }
     return null;
   }
 
-  const dt = Math.max((timestamp - player.lastTimestamp) / 1000, 0.2);
-  const dist = greatCircleDistance([player.lat, player.lng], [lat, lng], 'm');
-  player.speedMs = dist / dt;
-
-  if (player.speedMs > SPEED_LIMIT_MS) {
-    player.speedWarning = true;
-    player.activeTrail = [];
-    player.lat = lat;
-    player.lng = lng;
-    player.lastTimestamp = timestamp;
-    return { type: 'SPEED_LIMIT', playerId: id };
-  }
-
-  player.speedWarning = false;
-  if (dist < JITTER_THRESHOLD_METERS) return null;
-
-  player.lat = lat;
-  player.lng = lng;
-  player.lastTimestamp = timestamp;
-
-  const hex = latLngToCell(lat, lng, RES);
-  if (typeof hex !== 'string' || hex.length === 0) return null;
-  let cutRival = null;
-  for (const rival of players.values()) {
-    if (
-      rival.id === id ||
-      !Array.isArray(rival.activeTrail) ||
-      !rival.activeTrail.includes(hex)
-    ) continue;
-    rival.activeTrail = [];
-    cutRival ??= rival;
-  }
-  if (cutRival) {
-    return { type: 'TRAIL_CUT', cutBy: player.name, victim: cutRival.name };
-  }
-
-  if (player.claimedHexes.has(hex) && player.activeTrail.length > 0) {
-    const capturedHexes = new Set();
-    for (const trailHex of player.activeTrail) {
-      if (!player.claimedHexes.has(trailHex)) {
-        player.claimedHexes.add(trailHex);
-        capturedHexes.add(trailHex);
-      }
-    }
-
-    for (const enclosedHex of findEnclosedHexes(player)) {
-      player.claimedHexes.add(enclosedHex);
-      capturedHexes.add(enclosedHex);
-    }
-
-    for (const rival of players.values()) {
-      if (rival.id === id) continue;
-      if (!(rival.claimedHexes instanceof Set)) rival.claimedHexes = new Set();
-      for (const capturedHex of capturedHexes) {
-        rival.claimedHexes.delete(capturedHex);
-      }
-    }
-
-    player.activeTrail = [];
-    const count = capturedHexes.size;
-    player.score += count;
-    return { type: 'CAPTURED', playerId: id, count };
-  }
-
-  if (
-    !player.claimedHexes.has(hex) &&
-    !player.activeTrail.includes(hex)
-  ) {
-    player.activeTrail.push(hex);
-  }
-
-  return null;
-}
-
-export function simulateScooterJump(id) {
-  const player = players.get(id);
-  if (!player) return null;
-
-  const startTimestamp = player.lastTimestamp ?? Date.now();
-  player.lastTimestamp = startTimestamp;
-  const latAfter60m = player.lat + 60 / 111_320;
-  return handleLocation(
-    id,
-    latAfter60m,
-    player.lng,
-    startTimestamp + 1000,
-    { skipRoadSnap: true },
-  );
-}
-
-export function getSnapshot() {
-  const claimedHexes = {};
-  const activeTrails = {};
-  const snapshotPlayers = [...new Map(
-    [...players.values()].map((player) => [player.id, player]),
-  ).values()];
-
-  for (const player of snapshotPlayers) {
-    for (const hex of player.claimedHexes) {
-      claimedHexes[hex] = {
-        ownerId: player.id,
-        color: player.color,
-        coords: cellToBoundary(hex),
-      };
-    }
-
-    if (player.activeTrail.length > 0) {
-      activeTrails[player.id] = {
-        color: player.color,
-        hexes: [...player.activeTrail],
-        coords: player.activeTrail.map((hex) => cellToBoundary(hex)),
-      };
-    }
-  }
-
-  return {
-    players: snapshotPlayers.map((player) => ({
-      ...player,
-      claimedHexes: [...player.claimedHexes],
-      activeTrail: [...player.activeTrail],
-    })),
-    claimedHexes,
-    activeTrails,
-  };
-}
-
-// A small instance API for server code; the exported functions remain useful
-// for callers that prefer the module-level engine.
-export class GameEngine {
-  get players() {
-    return players;
-  }
-
-  addPlayer(...args) {
-    return addPlayer(...args);
-  }
-
-  rebasePlayer(...args) {
-    return rebasePlayer(...args);
-  }
-
-  handleLocation(...args) {
-    return handleLocation(...args);
-  }
-
-  simulateScooterJump(...args) {
-    return simulateScooterJump(...args);
+  simulateScooterJump(id) {
+    const player = this.players.get(id);
+    if (!player) return null;
+    const startTimestamp = Date.now();
+    const offsetNorth = (player.lat - CENTER.lat) * METERS_PER_DEGREE_LAT;
+    const offsetEast = (player.lng - CENTER.lng) * METERS_PER_DEGREE_LNG;
+    const distanceFromCenter = Math.hypot(offsetNorth, offsetEast);
+    const north = distanceFromCenter < 1 ? 35 : -(offsetNorth / distanceFromCenter) * 35;
+    const east = distanceFromCenter < 1 ? 0 : -(offsetEast / distanceFromCenter) * 35;
+    player.lastTimestamp = startTimestamp;
+    return this.handleLocation(
+      id,
+      player.lat + north / METERS_PER_DEGREE_LAT,
+      player.lng + east / METERS_PER_DEGREE_LNG,
+      startTimestamp + 1000,
+      { forceSpeedMps: 35 },
+    );
   }
 
   getSnapshot() {
-    return getSnapshot();
+    const snapshotPlayers = [...new Map(
+      [...this.players.values()].map((player) => [player.id, player]),
+    ).values()]
+      .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+    const claimedHexes = {};
+    const activeTrails = {};
+
+    for (const player of snapshotPlayers) {
+      for (const hex of player.claimedHexes) {
+        claimedHexes[hex] = {
+          ownerId: player.id,
+          ownerName: player.name,
+          color: player.color,
+          boundary: makeBoundary(hex),
+        };
+      }
+      if (player.activeTrail.length > 0) {
+        activeTrails[player.id] = {
+          color: player.color,
+          hexes: [...player.activeTrail],
+          coords: player.activeTrail.map(makeBoundary),
+        };
+      }
+    }
+
+    return {
+      players: snapshotPlayers.map((player) => ({
+        id: player.id,
+        name: player.name,
+        color: player.color,
+        lat: player.lat,
+        lng: player.lng,
+        lastTimestamp: player.lastTimestamp,
+        speedMs: player.speedMs,
+        speedWarning: player.speedWarning,
+        claimedHexes: [...player.claimedHexes],
+        activeTrail: [...player.activeTrail],
+        score: player.score,
+        isBot: player.isBot,
+      })),
+      claimedHexes,
+      activeTrails,
+      lastEvent: this.lastEvent,
+    };
   }
 
   reset() {
-    players.clear();
+    this.players.clear();
+    this.lastEvent = null;
   }
 }
